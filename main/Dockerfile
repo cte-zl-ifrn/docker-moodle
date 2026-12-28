@@ -1,4 +1,4 @@
-ARG MOODLE_BASE_IMAGE=ctezlifrn/avamoodlebase:5.3.0.007-proximo-build
+ARG MOODLE_BASE_IMAGE=ctezlifrn/avamoodlebase:5.3.0.007-proximo
 FROM ${MOODLE_BASE_IMAGE} AS build
 
 ARG AVA_IMAGE_VERSION=ava_image_not_built

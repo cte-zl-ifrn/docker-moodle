@@ -376,13 +376,25 @@ jobs:
           scp -r ./helm ${{ vars.K8S_HOST }}:/tmp/moodle-proximo-chart
 
       - name: Executar Upgrade no Helm
+        env:
+          DEPLOY_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          K8S_HOST: ${{ vars.K8S_HOST }}
         run: |
-          DEPLOY_TAG="${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || github.sha }}"
-
-          ssh ${{ vars.K8S_HOST }} "helm upgrade --install moodle-proximo /tmp/moodle-proximo-chart \
-            --namespace ava \
-            --set image.tag=$DEPLOY_TAG \
-            --set image.repository=${{ env.IMAGE_PREFIX }}${{ env.DEV_IMAGE }}"
+          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "${IMAGE_PREFIX}${DEV_IMAGE}" <<'REMOTE'
+          set -eu
+          tag="$1"
+          repository="$2"
+          helm upgrade --install moodle-proximo /tmp/moodle-proximo-chart \
+            --namespace ava --reuse-values --wait --timeout 6m \
+            --set ingress.enabled=false \
+            --set-string "image.tag=$tag" --set-string "image.repository=$repository"
+          kubectl -n ava rollout status deployment/moodle-proximo --timeout=90s
+          kubectl -n ava exec deployment/moodle-proximo -- php -r \
+            'echo PHP_VERSION, PHP_EOL; exit(version_compare(PHP_VERSION, "8.3.38", "<") ? 1 : 0);'
+          helm upgrade moodle-proximo /tmp/moodle-proximo-chart \
+            --namespace ava --reuse-values --wait --timeout 3m \
+            --set ingress.enabled=true
+          REMOTE
 
   deploy-main:
     needs: [detect-base-changes, build-main]
