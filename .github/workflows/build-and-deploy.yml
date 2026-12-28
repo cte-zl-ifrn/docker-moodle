@@ -343,7 +343,7 @@ jobs:
     needs: [detect-base-changes, build-proximo]
     if: |
       needs.build-proximo.result == 'success' &&
-      needs.build-proximo.outputs.pull_available == 'true' &&
+      (needs.build-proximo.outputs.pull_available == 'true' || vars.PROXIMO_IMAGE_PULL_SECRET != '') &&
       needs.detect-base-changes.outputs.deploy_proximo == 'true'
     runs-on: [self-hosted, runner-dead]
     permissions:
@@ -361,15 +361,30 @@ jobs:
         env:
           DEPLOY_TAG: ${{ github.event.release.tag_name || github.ref_name }}
           K8S_HOST: ${{ vars.K8S_HOST }}
+          PULL_SECRET: ${{ vars.PROXIMO_IMAGE_PULL_SECRET }}
         run: |
-          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "$PROXIMO_IMAGE" <<'REMOTE'
+          if [[ -n "$PULL_SECRET" && ! "$PULL_SECRET" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then
+            echo "::error::Invalid PROXIMO_IMAGE_PULL_SECRET name"
+            exit 1
+          fi
+          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "$PROXIMO_IMAGE" "$PULL_SECRET" <<'REMOTE'
           set -eu
           tag="$1"
           repository="$2"
+          pull_secret="${3:-}"
+          pull_args=()
+          if [[ -n "$pull_secret" ]]; then
+            type=$(kubectl -n ava get secret "$pull_secret" -o jsonpath='{.type}')
+            if [[ "$type" != kubernetes.io/dockerconfigjson ]]; then
+              echo "Invalid image pull secret type for $pull_secret" >&2
+              exit 1
+            fi
+            pull_args=(--set-string "image.pullSecret=$pull_secret")
+          fi
           helm upgrade --install moodle-proximo /tmp/moodle-proximo-chart \
             --namespace ava --reuse-values --wait --timeout 6m \
             --set ingress.enabled=false \
-            --set-string "image.tag=$tag" --set-string "image.repository=$repository"
+            --set-string "image.tag=$tag" --set-string "image.repository=$repository" "${pull_args[@]}"
           kubectl -n ava rollout status deployment/moodle-proximo --timeout=90s
           kubectl -n ava exec deployment/moodle-proximo -- php -r \
             'echo PHP_VERSION, PHP_EOL; exit(version_compare(PHP_VERSION, "8.3.38", "<") ? 1 : 0);'
