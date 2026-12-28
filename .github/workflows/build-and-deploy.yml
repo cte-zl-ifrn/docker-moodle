@@ -13,6 +13,7 @@ env:
   BASE_IMAGE: ctezlifrn/avamoodlebase
   MAIN_IMAGE: ctezlifrn/avamoodle
   DEV_IMAGE: ctezlifrn/avamoodledev
+  PROXIMO_IMAGE: ghcr.io/cte-zl-ifrn/docker-moodle
 
 jobs:
   detect-base-changes:
@@ -269,6 +270,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: write
+    outputs:
+      pull_available: ${{ steps.pull_check.outputs.available }}
     env:
       IMAGE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
 
@@ -276,68 +280,22 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Check Docker Hub publication permissions
-        if: env.REGISTRY == '' || env.REGISTRY == 'docker.io'
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          python3 - <<'PYTHON'
-          import base64
-          import json
-          import os
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-
-          username = os.environ.get("DOCKERHUB_USERNAME")
-          password = os.environ.get("DOCKERHUB_TOKEN")
-          if not username or not password:
-              raise SystemExit("Docker Hub credentials are missing")
-          basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-
-          missing = []
-          for key in ("BASE_IMAGE", "DEV_IMAGE", "MAIN_IMAGE"):
-              repository = os.environ[key]
-              query = urllib.parse.urlencode({
-                  "service": "registry.docker.io",
-                  "scope": f"repository:{repository}:pull,push",
-              })
-              request = urllib.request.Request(
-                  f"https://auth.docker.io/token?{query}",
-                  headers={"Authorization": f"Basic {basic}"},
-              )
-              try:
-                  with urllib.request.urlopen(request, timeout=15) as response:
-                      token = json.load(response)["token"]
-              except urllib.error.HTTPError as error:
-                  raise SystemExit(f"Docker Hub authorization request failed (HTTP {error.code})") from None
-              payload = token.split(".")[1]
-              claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-              permissions = next((grant["actions"] for grant in claims["access"] if grant["name"] == repository), [])
-              print(f"{repository}: {', '.join(permissions) or 'no repository access'}")
-              if "push" not in permissions:
-                  missing.append(repository)
-          if missing:
-              raise SystemExit(f"Docker Hub push access is missing for {', '.join(missing)}")
-          PYTHON
-
       - name: Build IFRN base and proximo image
         env:
           NVM_INSTALL_SHA256: ${{ vars.NVM_INSTALL_SHA256 }}
         run: |
-          base="${IMAGE_PREFIX}${BASE_IMAGE}:${IMAGE_TAG}"
-          docker build --tag "$base" ./base
+          base="${PROXIMO_IMAGE}:base-${IMAGE_TAG}"
+          source_label="org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          docker build --label "$source_label" --tag "$base" ./base
           docker build --target dev \
             --build-arg MOODLE_BASE_IMAGE="$base" \
             --build-arg AVA_IMAGE_VERSION="${IMAGE_TAG%%-proximo*}" \
             --build-arg NVM_INSTALL_SHA256 \
-            --tag "${IMAGE_PREFIX}${DEV_IMAGE}:${IMAGE_TAG}" \
-            --tag "${IMAGE_PREFIX}${MAIN_IMAGE}:${IMAGE_TAG}" ./main
+            --label "$source_label" --tag "${PROXIMO_IMAGE}:${IMAGE_TAG}" ./main
 
       - name: Validate PHP and Moodle
         run: |
-          image="${IMAGE_PREFIX}${DEV_IMAGE}:${IMAGE_TAG}"
+          image="${PROXIMO_IMAGE}:${IMAGE_TAG}"
           docker run --rm "$image" php -v
           docker run --rm "$image" php -r 'exit(version_compare(PHP_VERSION, "8.3.38", "<") || !extension_loaded("pgsql") || !extension_loaded("redis") ? 1 : 0);'
           docker run --rm "$image" apache2ctl configtest
@@ -345,23 +303,36 @@ jobs:
           docker run --rm "$image" test -f /var/www/html/vendor/autoload.php
           docker run --rm "$image" sh -c 'test -f admin/cli/cron.php && test -f public/login/index.php && find public -name version.php | wc -l'
 
-      - name: Log in to Docker Registry
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish proximo images
         run: |
-          docker push "${IMAGE_PREFIX}${BASE_IMAGE}:${IMAGE_TAG}"
-          docker push "${IMAGE_PREFIX}${DEV_IMAGE}:${IMAGE_TAG}"
-          docker push "${IMAGE_PREFIX}${MAIN_IMAGE}:${IMAGE_TAG}"
+          docker push "${PROXIMO_IMAGE}:base-${IMAGE_TAG}"
+          docker push "${PROXIMO_IMAGE}:${IMAGE_TAG}"
+
+      - name: Check anonymous image pull
+        id: pull_check
+        run: |
+          anonymous_config=$(mktemp -d)
+          trap 'rm -rf "$anonymous_config"' EXIT
+          if manifest=$(DOCKER_CONFIG="$anonymous_config" docker buildx imagetools inspect "${PROXIMO_IMAGE}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}'); then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Public image manifest $manifest"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::The cluster cannot pull the image anonymously. Check the GitHub package visibility."
+          fi
 
   deploy-proximo:
     needs: [detect-base-changes, build-proximo]
     if: |
       needs.build-proximo.result == 'success' &&
+      needs.build-proximo.outputs.pull_available == 'true' &&
       needs.detect-base-changes.outputs.deploy_proximo == 'true'
     runs-on: [self-hosted, runner-dead]
     permissions:
@@ -380,7 +351,7 @@ jobs:
           DEPLOY_TAG: ${{ github.event.release.tag_name || github.ref_name }}
           K8S_HOST: ${{ vars.K8S_HOST }}
         run: |
-          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "${IMAGE_PREFIX}${DEV_IMAGE}" <<'REMOTE'
+          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "$PROXIMO_IMAGE" <<'REMOTE'
           set -eu
           tag="$1"
           repository="$2"
