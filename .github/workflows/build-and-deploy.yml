@@ -276,6 +276,52 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Check Docker Hub publication permissions
+        if: env.REGISTRY == '' || env.REGISTRY == 'docker.io'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          username = os.environ.get("DOCKERHUB_USERNAME")
+          password = os.environ.get("DOCKERHUB_TOKEN")
+          if not username or not password:
+              raise SystemExit("Docker Hub credentials are missing")
+          basic = base64.b64encode(f"{username}:{password}".encode()).decode()
+
+          missing = []
+          for key in ("BASE_IMAGE", "DEV_IMAGE", "MAIN_IMAGE"):
+              repository = os.environ[key]
+              query = urllib.parse.urlencode({
+                  "service": "registry.docker.io",
+                  "scope": f"repository:{repository}:pull,push",
+              })
+              request = urllib.request.Request(
+                  f"https://auth.docker.io/token?{query}",
+                  headers={"Authorization": f"Basic {basic}"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      token = json.load(response)["token"]
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(f"Docker Hub authorization request failed (HTTP {error.code})") from None
+              payload = token.split(".")[1]
+              claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+              permissions = next((grant["actions"] for grant in claims["access"] if grant["name"] == repository), [])
+              print(f"{repository}: {', '.join(permissions) or 'no repository access'}")
+              if "push" not in permissions:
+                  missing.append(repository)
+          if missing:
+              raise SystemExit(f"Docker Hub push access is missing for {', '.join(missing)}")
+          PYTHON
+
       - name: Build IFRN base and proximo image
         env:
           NVM_INSTALL_SHA256: ${{ vars.NVM_INSTALL_SHA256 }}
