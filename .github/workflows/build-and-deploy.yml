@@ -13,6 +13,7 @@ env:
   BASE_IMAGE: ctezlifrn/avamoodlebase
   MAIN_IMAGE: ctezlifrn/avamoodle
   DEV_IMAGE: ctezlifrn/avamoodledev
+  PROXIMO_IMAGE: ghcr.io/cte-zl-ifrn/docker-moodle
 
 jobs:
   detect-base-changes:
@@ -25,6 +26,7 @@ jobs:
       is_prod: ${{ steps.tag_check.outputs.is_prod }}
       is_test: ${{ steps.tag_check.outputs.is_test }}
       is_proximo: ${{ steps.tag_check.outputs.is_proximo }}
+      deploy_proximo: ${{ steps.tag_check.outputs.deploy_proximo }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -33,8 +35,9 @@ jobs:
 
       - name: Validar Formato da Tag (Trava de Segurança)
         id: tag_check
+        env:
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
-          TAG="${{ github.event.release.tag_name || github.ref_name }}"
           echo "Avaliando a tag: $TAG"
 
           # Trava PROD: Aceita APENAS números separados por pontos (ex: 4.5.11.056)
@@ -51,12 +54,17 @@ jobs:
             echo "is_test=true" >> $GITHUB_OUTPUT
             echo "is_proximo=false" >> $GITHUB_OUTPUT
 
-          # Trava PROXIMO: Aceita a sequência de números terminada em -proximo
-          elif [[ "$TAG" =~ ^[0-9]+(\.[0-9]+)+-proximo$ ]]; then
+          # Tags -proximo-build publicam a imagem para validação antes do deploy manual.
+          elif [[ "$TAG" =~ ^[0-9]+(\.[0-9]+)+-proximo(-build)?$ ]]; then
             echo "✅ Tag de PROXIMO identificada e validada."
             echo "is_prod=false" >> $GITHUB_OUTPUT
             echo "is_test=false" >> $GITHUB_OUTPUT
             echo "is_proximo=true" >> $GITHUB_OUTPUT
+            if [[ "$TAG" == *-build ]]; then
+              echo "deploy_proximo=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "deploy_proximo=true" >> "$GITHUB_OUTPUT"
+            fi
 
           # Bloqueio padrão para qualquer outra coisa (ex: v1, bugfix, wip)
           else
@@ -69,7 +77,7 @@ jobs:
       - name: Check changes in /base directory
         id: changes
         run: |
-          CURRENT_TAG="${{ github.ref_name }}"
+          CURRENT_TAG="$GITHUB_REF_NAME"
           echo "Current tag: $CURRENT_TAG"
 
           if [ ! -d "base" ]; then
@@ -110,7 +118,7 @@ jobs:
     # Só builda a base se houve mudança E se a tag passou na nossa trava (prod ou test)
     if: |
       needs.detect-base-changes.outputs.base_changed == 'true' &&
-      (needs.detect-base-changes.outputs.is_prod == 'true' || needs.detect-base-changes.outputs.is_test == 'true' || needs.detect-base-changes.outputs.is_proximo == 'true')
+      (needs.detect-base-changes.outputs.is_prod == 'true' || needs.detect-base-changes.outputs.is_test == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -257,55 +265,86 @@ jobs:
             --set image.repository=${{ env.IMAGE_PREFIX }}${{ env.DEV_IMAGE }}"
 
   build-proximo:
-    # Escutando a trava de proximo
-    needs: [detect-base-changes, build-base]
-    if: |
-      always() &&
-      (needs.build-base.result == 'success' || needs.build-base.result == 'skipped') &&
-      needs.detect-base-changes.outputs.is_proximo == 'true'
+    needs: detect-base-changes
+    if: needs.detect-base-changes.outputs.is_proximo == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      pull_available: ${{ steps.pull_check.outputs.available }}
+    env:
+      IMAGE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Extract Clean Version
-        run: echo "CLEAN_VERSION=$(echo '${{ github.event.release.tag_name || github.ref_name }}' | sed -E 's/-proximo$//')" >> $GITHUB_ENV
+      - name: Build IFRN base and proximo image
+        env:
+          NVM_INSTALL_SHA256: ${{ vars.NVM_INSTALL_SHA256 }}
+        run: |
+          base="${PROXIMO_IMAGE}:base-${IMAGE_TAG}"
+          source_label="org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          docker build --label "$source_label" --tag "$base" ./base
+          docker build --target dev \
+            --build-arg MOODLE_BASE_IMAGE="$base" \
+            --build-arg AVA_IMAGE_VERSION="${IMAGE_TAG%%-proximo*}" \
+            --build-arg NVM_INSTALL_SHA256 \
+            --label "$source_label" --tag "${PROXIMO_IMAGE}:${IMAGE_TAG}" ./main
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - name: Validate PHP and Moodle
+        run: |
+          image="${PROXIMO_IMAGE}:${IMAGE_TAG}"
+          docker run --rm "$image" php -v
+          docker run --rm "$image" php -r 'exit(version_compare(PHP_VERSION, "8.3.38", "<") || !extension_loaded("pgsql") || !extension_loaded("redis") ? 1 : 0);'
+          docker run --rm "$image" apache2ctl configtest
+          docker run --rm "$image" php -l /var/www/html/config.php
+          docker run --rm "$image" test -f /var/www/html/vendor/autoload.php
+          docker run --rm "$image" sh -c 'test -f admin/cli/cron.php && test -f public/login/index.php && find public -name version.php | wc -l'
 
-      - name: Log in to Docker Registry
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push proximo image
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
-        with:
-          context: ./main
-          target: dev
-          push: true
-          tags: |
-            ${{ env.IMAGE_PREFIX }}${{ env.DEV_IMAGE }}:${{ github.event.release.tag_name || github.ref_name }}
-            ${{ env.IMAGE_PREFIX }}${{ env.MAIN_IMAGE }}:${{ github.event.release.tag_name || github.ref_name }}
-          build-args: |
-            AVA_IMAGE_VERSION=${{ env.CLEAN_VERSION }}
-            NVM_INSTALL_SHA256=${{ vars.NVM_INSTALL_SHA256 }}
-            PHPUNIT_11_PHAR_SHA256=${{ vars.PHPUNIT_11_PHAR_SHA256 }}
+      - name: Publish proximo images
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          for tag in "base-${IMAGE_TAG}" "$IMAGE_TAG"; do
+            image="${PROXIMO_IMAGE}:$tag"
+            skopeo copy --retry-times 2 --format oci \
+              --dest-authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
+              "docker-daemon:$image" "docker://$image"
+            skopeo inspect --no-tags \
+              --authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
+              --format '{{.Name}}@{{.Digest}}' "docker://$image"
+          done
+
+      - name: Check anonymous image pull
+        id: pull_check
+        run: |
+          anonymous_config=$(mktemp -d)
+          trap 'rm -rf "$anonymous_config"' EXIT
+          if manifest=$(DOCKER_CONFIG="$anonymous_config" docker buildx imagetools inspect "${PROXIMO_IMAGE}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}'); then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Public image manifest $manifest"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::The cluster cannot pull the image anonymously. Check the GitHub package visibility."
+          fi
 
   deploy-proximo:
-    needs: [detect-base-changes, build-proximo, build-base]
+    needs: [detect-base-changes, build-proximo]
     if: |
-      always() &&
-      (needs.build-base.result == 'success' || needs.build-base.result == 'skipped') &&
       needs.build-proximo.result == 'success' &&
-      needs.detect-base-changes.outputs.is_proximo == 'true'
+      needs.build-proximo.outputs.pull_available == 'true' &&
+      needs.detect-base-changes.outputs.deploy_proximo == 'true'
     runs-on: [self-hosted, runner-dead]
     permissions:
       contents: read
@@ -319,13 +358,25 @@ jobs:
           scp -r ./helm ${{ vars.K8S_HOST }}:/tmp/moodle-proximo-chart
 
       - name: Executar Upgrade no Helm
+        env:
+          DEPLOY_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          K8S_HOST: ${{ vars.K8S_HOST }}
         run: |
-          DEPLOY_TAG="${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || github.sha }}"
-
-          ssh ${{ vars.K8S_HOST }} "helm upgrade --install moodle-proximo /tmp/moodle-proximo-chart \
-            --namespace ava \
-            --set image.tag=$DEPLOY_TAG \
-            --set image.repository=${{ env.IMAGE_PREFIX }}${{ env.DEV_IMAGE }}"
+          ssh "$K8S_HOST" bash -s -- "$DEPLOY_TAG" "$PROXIMO_IMAGE" <<'REMOTE'
+          set -eu
+          tag="$1"
+          repository="$2"
+          helm upgrade --install moodle-proximo /tmp/moodle-proximo-chart \
+            --namespace ava --reuse-values --wait --timeout 6m \
+            --set ingress.enabled=false \
+            --set-string "image.tag=$tag" --set-string "image.repository=$repository"
+          kubectl -n ava rollout status deployment/moodle-proximo --timeout=90s
+          kubectl -n ava exec deployment/moodle-proximo -- php -r \
+            'echo PHP_VERSION, PHP_EOL; exit(version_compare(PHP_VERSION, "8.3.38", "<") ? 1 : 0);'
+          helm upgrade moodle-proximo /tmp/moodle-proximo-chart \
+            --namespace ava --reuse-values --wait --timeout 3m \
+            --set ingress.enabled=true
+          REMOTE
 
   deploy-main:
     needs: [detect-base-changes, build-main]
