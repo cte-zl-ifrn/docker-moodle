@@ -1,4 +1,4 @@
-ARG MOODLE_BASE_IMAGE=ghcr.io/cte-zl-ifrn/docker-moodle:base-5.3.0.008-proximo
+ARG MOODLE_BASE_IMAGE=ghcr.io/cte-zl-ifrn/docker-moodle:base-5.3.0.009-proximo
 FROM ${MOODLE_BASE_IMAGE} AS build
 
 ARG AVA_IMAGE_VERSION=ava_image_not_built
