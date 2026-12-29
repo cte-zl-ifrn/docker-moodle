@@ -10,6 +10,7 @@ ENV MOODLE_VERSION=4.5.15
 ADD build/php-extensions.sh             /tmp/build/php-extensions.sh
 ADD build/locale.gen                    /etc/locale.gen
 ADD runtime/shell/                      /usr/local/bin/
+ADD runtime/logrotate/moodle-cron.conf /usr/local/etc/moodle-cron-logrotate.conf
 ADD runtime/ini/                        /usr/local/etc/php/conf.d/
 ADD runtime/apache/                     /etc/apache2/conf-available/
 
